@@ -17,6 +17,7 @@
 #include <wolfssl/wolfcrypt/chacha.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include "mldsa_keys.h"
+#include "dtls13_record.h"
 
 #define TAG_KEM_PUB       0x01
 #define TAG_SERVER_SIG_0  0x11
@@ -72,8 +73,50 @@ void my_udp_callback(uint32_t src_ip, uint16_t src_port, uint16_t dst_port, void
     (void)src_ip; (void)src_port;
     if (dst_port != 5005 || length < 1) return;
     const uint8_t *buf = (const uint8_t *)data;
+
+    // Check for RFC 9147 DTLS 1.3 Record Layer Framing
+    if (length >= sizeof(dtls_record_header_t)) {
+        const dtls_record_header_t *rh = (const dtls_record_header_t *)buf;
+        if (rh->content_type == DTLS_CONTENT_HANDSHAKE &&
+            length >= (sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t))) {
+            const dtls_handshake_header_t *hh = (const dtls_handshake_header_t *)(buf + sizeof(dtls_record_header_t));
+            const uint8_t *frag = buf + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t);
+            uint32_t frag_len = length - sizeof(dtls_record_header_t) - sizeof(dtls_handshake_header_t);
+
+            if (hh->msg_type == DTLS_HS_SERVER_HELLO && frag_len >= WC_ML_KEM_512_PUBLIC_KEY_SIZE) {
+                memcpy(server_pub_key, frag, WC_ML_KEM_512_PUBLIC_KEY_SIZE);
+                got_pub_key = 1;
+                printf(" [DTLS 1.3 RX: ServerHello (ML-KEM-512 PubKey %d B)]\n", WC_ML_KEM_512_PUBLIC_KEY_SIZE);
+                return;
+            } else if (hh->msg_type == DTLS_HS_CERTIFICATE_VERIFY) {
+                uint32_t offset = dtls_get_uint24(hh->fragment_offset);
+                if (offset == 0 && frag_len >= 1210) {
+                    memcpy(&server_sig[0], frag, 1210);
+                    got_server_sig_0 = 1;
+                    printf(" [DTLS 1.3 RX: CertificateVerify Chunk 0 (1210 B)]\n");
+                    return;
+                } else if (offset == 1210 && frag_len >= 1210) {
+                    memcpy(&server_sig[1210], frag, 1210);
+                    got_server_sig_1 = 1;
+                    printf(" [DTLS 1.3 RX: CertificateVerify Chunk 1 (1210 B)]\n");
+                    return;
+                }
+            }
+        } else if (rh->content_type == DTLS_CONTENT_APPLICATION_DATA && length > sizeof(dtls_record_header_t)) {
+            if (got_server_ack) return;
+            const uint8_t *app_data = buf + sizeof(dtls_record_header_t);
+            rx_ack_len = length - sizeof(dtls_record_header_t);
+            if (rx_ack_len < (int)sizeof(rx_ack_buf)) {
+                memcpy(rx_ack_buf, app_data, rx_ack_len);
+                got_server_ack = 1;
+                printf(" [DTLS 1.3 RX: ApplicationData Server ACK (%d B)]\n", rx_ack_len);
+                return;
+            }
+        }
+    }
+
+    // Fallback for unencapsulated packets
     uint8_t tag = buf[0];
-    
     if (tag == TAG_KEM_PUB && length >= (1 + WC_ML_KEM_512_PUBLIC_KEY_SIZE)) {
         memcpy(server_pub_key, &buf[1], WC_ML_KEM_512_PUBLIC_KEY_SIZE);
         got_pub_key = 1;
@@ -141,12 +184,28 @@ int main(void)
     if (udp_arp_resolve(server_ip)) {
         printf("[CLIENT] ARP Success! Server MAC resolved.\n");
         
-        // 3. Request Server Public Key & ML-DSA Signature
-        printf("[CLIENT] Requesting Signed ML-KEM Public Key from Server...\n");
+        // 3. Request Server Public Key & ML-DSA Signature via DTLS 1.3 ClientHello
+        printf("[CLIENT] Requesting DTLS 1.3 ServerHello from Server...\n");
         while(!got_pub_key || !got_server_sig_0 || !got_server_sig_1) {
-            char *tx_buf = (char *)udp_get_tx_buffer();
-            memcpy(tx_buf, "HELLO", 5);
-            udp_send(5005, 5005, 5);
+            uint8_t *tx = (uint8_t *)udp_get_tx_buffer();
+            dtls_record_header_t *rh = (dtls_record_header_t *)tx;
+            dtls_handshake_header_t *hh = (dtls_handshake_header_t *)(tx + sizeof(dtls_record_header_t));
+            dtls_client_hello_min_t *ch = (dtls_client_hello_min_t *)(tx + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t));
+            
+            dtls_build_record_header(rh, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 0,
+                                     sizeof(dtls_handshake_header_t) + sizeof(dtls_client_hello_min_t));
+            dtls_build_handshake_header(hh, DTLS_HS_CLIENT_HELLO, sizeof(dtls_client_hello_min_t), 0, 0, sizeof(dtls_client_hello_min_t));
+            
+            ch->client_version = (uint16_t)((DTLS_VERSION_1_3 >> 8) | (DTLS_VERSION_1_3 << 8));
+            CustomRngGenerateBlock(ch->random, 32);
+            ch->session_id_length = 0;
+            ch->cookie_length = 0;
+            ch->cipher_suites_length = (uint16_t)((2 >> 8) | (2 << 8));
+            ch->cipher_suite = (uint16_t)((0x1303 >> 8) | (0x1303 << 8)); // TLS_CHACHA20_POLY1305_SHA256
+            ch->compression_methods_len = 1;
+            ch->compression_method = 0;
+
+            udp_send(5005, 5005, sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + sizeof(dtls_client_hello_min_t));
             
             for(int i=0; i<3000; i++) {
                 udp_service();
@@ -228,37 +287,55 @@ int main(void)
         printf("[CLIENT] ChaCha20 Payload Encrypted! Cycles: %lu, Instructions: %lu\n",
                (unsigned long)(c_end - c_start), (unsigned long)(i_end - i_start));
 
-        // 8. Transmit Response to Server:
-        // Flight: Ciphertext+Payload -> Sig Chunk 0 -> Sig Chunk 1
-        printf("[CLIENT] Transmitting Ciphertext, Signature, and ChaCha20 Payload to Server...\n");
+        // 8. Transmit DTLS 1.3 Handshake Flight to Server:
+        // Record 1: DTLS 1.3 Finished [Ciphertext (768 B) + ChaCha20 Telemetry]
+        // Record 2: DTLS 1.3 CertificateVerify Chunk 0 (1210 B)
+        // Record 3: DTLS 1.3 CertificateVerify Chunk 1 (1210 B)
+        printf("[CLIENT] Transmitting DTLS 1.3 Finished & CertificateVerify Chunks to Server...\n");
         
-        // Packet 1: [TAG_KEM_CIPHER | ciphertext | encrypted_payload]
+        // Packet 1: DTLS 1.3 Finished (KEM Ciphertext + ChaCha20 Encrypted Telemetry)
         uint8_t *tx = (uint8_t *)udp_get_tx_buffer();
-        tx[0] = TAG_KEM_CIPHER;
-        memcpy(&tx[1], ciphertext, sizeof(ciphertext));
-        memcpy(&tx[1 + sizeof(ciphertext)], encrypted_payload, strlen(msg));
-        udp_send(5005, 5005, 1 + sizeof(ciphertext) + strlen(msg));
+        dtls_record_header_t *rh = (dtls_record_header_t *)tx;
+        dtls_handshake_header_t *hh = (dtls_handshake_header_t *)(tx + sizeof(dtls_record_header_t));
+        uint32_t p1_payload_len = sizeof(ciphertext) + strlen(msg);
+
+        dtls_build_record_header(rh, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 1,
+                                 sizeof(dtls_handshake_header_t) + p1_payload_len);
+        dtls_build_handshake_header(hh, DTLS_HS_FINISHED, p1_payload_len, 3, 0, p1_payload_len);
+        uint8_t *p1_data = tx + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t);
+        memcpy(p1_data, ciphertext, sizeof(ciphertext));
+        memcpy(p1_data + sizeof(ciphertext), encrypted_payload, strlen(msg));
+        udp_send(5005, 5005, sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + p1_payload_len);
         for(volatile int delay=0; delay<30000; delay++);
 
-        // Packet 2: [TAG_CLIENT_SIG_0 | client_sig[0..1209]]
+        // Packet 2: DTLS 1.3 CertificateVerify Chunk 0 (Client ML-DSA Signature [0..1209])
         tx = (uint8_t *)udp_get_tx_buffer();
-        tx[0] = TAG_CLIENT_SIG_0;
-        memcpy(&tx[1], &client_sig[0], 1210);
-        udp_send(5005, 5005, 1 + 1210);
+        rh = (dtls_record_header_t *)tx;
+        hh = (dtls_handshake_header_t *)(tx + sizeof(dtls_record_header_t));
+        dtls_build_record_header(rh, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 2,
+                                 sizeof(dtls_handshake_header_t) + 1210);
+        dtls_build_handshake_header(hh, DTLS_HS_CERTIFICATE_VERIFY, MLDSA_SIG_SIZE, 4, 0, 1210);
+        memcpy(tx + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t), &client_sig[0], 1210);
+        udp_send(5005, 5005, sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + 1210);
         for(volatile int delay=0; delay<30000; delay++);
 
-        // Packet 3: [TAG_CLIENT_SIG_1 | client_sig[1210..2419]]
+        // Packet 3: DTLS 1.3 CertificateVerify Chunk 1 (Client ML-DSA Signature [1210..2419])
         tx = (uint8_t *)udp_get_tx_buffer();
-        tx[0] = TAG_CLIENT_SIG_1;
-        memcpy(&tx[1], &client_sig[1210], 1210);
-        udp_send(5005, 5005, 1 + 1210);
+        rh = (dtls_record_header_t *)tx;
+        hh = (dtls_handshake_header_t *)(tx + sizeof(dtls_record_header_t));
+        dtls_build_record_header(rh, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 3,
+                                 sizeof(dtls_handshake_header_t) + 1210);
+        dtls_build_handshake_header(hh, DTLS_HS_CERTIFICATE_VERIFY, MLDSA_SIG_SIZE, 4, 1210, 1210);
+        memcpy(tx + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t), &client_sig[1210], 1210);
+        udp_send(5005, 5005, sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + 1210);
+        udp_service();
 
         printf("[CLIENT] Packets sent! Awaiting Server Encrypted ACK...\n");
 
         // 9. Wait for Encrypted Server ACK
         while(!got_server_ack) {
             udp_service();
-            for(volatile int delay=0; delay<300; delay++);
+            for(volatile int delay=0; delay<100; delay++);
         }
 
         unsigned char decrypted_ack[128] = {0};
@@ -271,10 +348,9 @@ int main(void)
         printf("================================================================\n\n");
         printf("All Post-Quantum Cryptographic operations completed successfully.\n");
         printf("Network channel is immune to Quantum Computing & MITM attacks.\n");
+        printf("[CLIENT] Handshake & secure session established. Session complete.\n\n");
 
-        while(1) {
-            udp_service();
-        }
+        return 0;
     }
 
     return 0;

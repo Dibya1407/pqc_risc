@@ -30,7 +30,7 @@ echo "Press Ctrl+C to stop capture when handshake completes."
 echo ""
 
 if command -v tshark >/dev/null 2>&1; then
-    sudo tshark -i tap0 -f "udp port 5005" -P -w "$TEMP_FILE" || true
+    sudo tshark -i tap0 -d udp.port==5005,dtls -f "udp port 5005" -P -w "$TEMP_FILE" || true
 elif command -v tcpdump >/dev/null 2>&1; then
     sudo tcpdump -i tap0 udp port 5005 -w "$TEMP_FILE" -v || true
 else

@@ -16,6 +16,7 @@
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/chacha.h>
 #include "mldsa_keys.h"
+#include "dtls13_record.h"
 
 int CustomRngGenerateBlock(unsigned char *out, unsigned int sz) {
     FILE* f = fopen("/dev/urandom", "r");
@@ -121,22 +122,38 @@ static void send_server_flight(int sockfd, struct sockaddr_ll *sll,
                                const uint8_t *pub_key, size_t pub_key_sz,
                                const uint8_t *sig, size_t sig_sz) {
     (void)sig_sz;
-    uint8_t msg_pub[1 + pub_key_sz];
-    msg_pub[0] = TAG_KEM_PUB;
-    memcpy(&msg_pub[1], pub_key, pub_key_sz);
-    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_pub, sizeof(msg_pub));
+    
+    // Packet A: DTLS 1.3 ServerHello carrying ML-KEM-512 Public Key (800 bytes)
+    uint8_t pkt_a[sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + pub_key_sz];
+    dtls_record_header_t *rh_a = (dtls_record_header_t *)pkt_a;
+    dtls_handshake_header_t *hh_a = (dtls_handshake_header_t *)(pkt_a + sizeof(dtls_record_header_t));
+    dtls_build_record_header(rh_a, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 1,
+                             sizeof(dtls_handshake_header_t) + pub_key_sz);
+    dtls_build_handshake_header(hh_a, DTLS_HS_SERVER_HELLO, pub_key_sz, 1, 0, pub_key_sz);
+    memcpy(pkt_a + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t), pub_key, pub_key_sz);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, pkt_a, sizeof(pkt_a));
     usleep(250000); // 250ms LiteEth hardware FIFO pacing
 
-    uint8_t msg_sig0[1 + 1210];
-    msg_sig0[0] = TAG_SERVER_SIG_0;
-    memcpy(&msg_sig0[1], &sig[0], 1210);
-    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_sig0, sizeof(msg_sig0));
+    // Packet B: DTLS 1.3 CertificateVerify Chunk 0 (1210 bytes)
+    uint8_t pkt_b[sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + 1210];
+    dtls_record_header_t *rh_b = (dtls_record_header_t *)pkt_b;
+    dtls_handshake_header_t *hh_b = (dtls_handshake_header_t *)(pkt_b + sizeof(dtls_record_header_t));
+    dtls_build_record_header(rh_b, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 2,
+                             sizeof(dtls_handshake_header_t) + 1210);
+    dtls_build_handshake_header(hh_b, DTLS_HS_CERTIFICATE_VERIFY, MLDSA_SIG_SIZE, 2, 0, 1210);
+    memcpy(pkt_b + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t), &sig[0], 1210);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, pkt_b, sizeof(pkt_b));
     usleep(250000);
 
-    uint8_t msg_sig1[1 + 1210];
-    msg_sig1[0] = TAG_SERVER_SIG_1;
-    memcpy(&msg_sig1[1], &sig[1210], 1210);
-    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_sig1, sizeof(msg_sig1));
+    // Packet C: DTLS 1.3 CertificateVerify Chunk 1 (1210 bytes)
+    uint8_t pkt_c[sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t) + 1210];
+    dtls_record_header_t *rh_c = (dtls_record_header_t *)pkt_c;
+    dtls_handshake_header_t *hh_c = (dtls_handshake_header_t *)(pkt_c + sizeof(dtls_record_header_t));
+    dtls_build_record_header(rh_c, DTLS_CONTENT_HANDSHAKE, DTLS_EPOCH_HANDSHAKE, 3,
+                             sizeof(dtls_handshake_header_t) + 1210);
+    dtls_build_handshake_header(hh_c, DTLS_HS_CERTIFICATE_VERIFY, MLDSA_SIG_SIZE, 2, 1210, 1210);
+    memcpy(pkt_c + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t), &sig[1210], 1210);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, pkt_c, sizeof(pkt_c));
 }
 
 int main() {
@@ -199,14 +216,14 @@ int main() {
         exit(EXIT_FAILURE);
     }
 
-    printf("[Server] RAW Socket Bound to tap0. Awaiting Client Probe on Port %d...\n", PORT);
+    printf("[Server] DTLS 1.3 Server listening on tap0 (Port %d). Awaiting ClientHello...\n", PORT);
     
     uint8_t client_mac[6];
     uint8_t server_mac[6];
     uint32_t client_ip = 0;
     uint32_t server_ip = 0;
 
-    // 4. Wait for Client "HELLO" Probe
+    // 4. Wait for Client "HELLO" Probe (supports raw HELLO or DTLS 1.3 ClientHello)
     while(1) {
         recvfrom(sockfd, buffer, MAXLINE, 0, NULL, NULL);
         struct ethhdr *eth = (struct ethhdr *)buffer;
@@ -215,9 +232,24 @@ int main() {
             if (iph->protocol == IPPROTO_UDP) {
                 struct udphdr *udph = (struct udphdr *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4);
                 if (ntohs(udph->dest) == PORT) {
-                    char *payload = (char *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr));
-                    if (strncmp(payload, "HELLO", 5) == 0) {
-                        printf("\n[Server] >> Received HELLO probe from RISC-V Client!\n");
+                    uint8_t *payload = (uint8_t *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr));
+                    int plen = ntohs(udph->len) - sizeof(struct udphdr);
+                    
+                    int is_client_hello = 0;
+                    if (plen >= 5 && strncmp((char *)payload, "HELLO", 5) == 0) {
+                        is_client_hello = 1;
+                    } else if (plen >= (int)(sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t))) {
+                        dtls_record_header_t *rh = (dtls_record_header_t *)payload;
+                        if (rh->content_type == DTLS_CONTENT_HANDSHAKE) {
+                            dtls_handshake_header_t *hh = (dtls_handshake_header_t *)(payload + sizeof(dtls_record_header_t));
+                            if (hh->msg_type == DTLS_HS_CLIENT_HELLO) {
+                                is_client_hello = 1;
+                            }
+                        }
+                    }
+
+                    if (is_client_hello) {
+                        printf("\n[Server] >> Received DTLS 1.3 ClientHello probe from RISC-V Client!\n");
                         memcpy(client_mac, eth->h_source, 6);
                         memcpy(server_mac, eth->h_dest, 6);
                         client_ip = iph->saddr;
@@ -229,20 +261,14 @@ int main() {
         }
     }
 
-    // 5. Transmit Authenticated Public Key Flight:
-    // Packet A: [TAG_KEM_PUB (0x01) | pub_key (800B)]
-    // Packet B: [TAG_SERVER_SIG_0 (0x11) | server_sig[0..1209]]
-    // Packet C: [TAG_SERVER_SIG_1 (0x12) | server_sig[1210..2419]]
-    printf("[Server] Transmitting ML-KEM-512 Public Key + ML-DSA-44 Signature...\n");
+    // 5. Transmit Authenticated Public Key Flight (DTLS 1.3 ServerHello + CertificateVerify):
+    printf("[Server] Transmitting DTLS 1.3 ServerHello (ML-KEM-512) + CertificateVerify (ML-DSA-44)...\n");
     send_server_flight(sockfd, &sll, server_mac, client_mac, server_ip, client_ip,
                        pub_key, sizeof(pub_key), server_sig, sizeof(server_sig));
-    printf("[Server] >> Public Key and Digital Signature Dispatched (Server Authenticated)!\n\n");
+    printf("[Server] >> DTLS 1.3 KeyShare and Digital Signature Dispatched!\n\n");
 
-    // 6. Receive Client Response:
-    // - Packet with KEM Ciphertext + Encrypted ChaCha20 Payload
-    // - Packet with Client ML-DSA Signature Chunk 0
-    // - Packet with Client ML-DSA Signature Chunk 1
-    printf("[Server] Awaiting Client Ciphertext, ML-DSA Signature, and ChaCha20 Payload...\n");
+    // 6. Receive Client Response (DTLS 1.3 Finished + CertificateVerify Chunks):
+    printf("[Server] Awaiting Client DTLS 1.3 Finished & CertificateVerify Chunks...\n");
 
     uint8_t client_sig[MLDSA_SIG_SIZE];
     memset(client_sig, 0, sizeof(client_sig));
@@ -263,11 +289,54 @@ int main() {
                     uint8_t *payload = (uint8_t *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr));
                     int plen = ntohs(udph->len) - sizeof(struct udphdr);
                     
-                    if (plen == 5 && strncmp((char *)payload, "HELLO", 5) == 0) {
-                        printf("[Server] >> Client re-probe 'HELLO' received. Retransmitting Public Key + Signatures...\n");
+                    int is_reprobe = 0;
+                    if (plen >= 5 && strncmp((char *)payload, "HELLO", 5) == 0) {
+                        is_reprobe = 1;
+                    } else if (plen >= (int)(sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t))) {
+                        dtls_record_header_t *rh = (dtls_record_header_t *)payload;
+                        if (rh->content_type == DTLS_CONTENT_HANDSHAKE) {
+                            dtls_handshake_header_t *hh = (dtls_handshake_header_t *)(payload + sizeof(dtls_record_header_t));
+                            if (hh->msg_type == DTLS_HS_CLIENT_HELLO) {
+                                is_reprobe = 1;
+                            }
+                        }
+                    }
+
+                    if (is_reprobe) {
+                        printf("[Server] >> Client re-probe received. Retransmitting DTLS 1.3 ServerHello + Signatures...\n");
                         send_server_flight(sockfd, &sll, server_mac, client_mac, server_ip, client_ip,
                                            pub_key, sizeof(pub_key), server_sig, sizeof(server_sig));
+                    } else if (plen >= (int)(sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t))) {
+                        dtls_record_header_t *rh = (dtls_record_header_t *)payload;
+                        dtls_handshake_header_t *hh = (dtls_handshake_header_t *)(payload + sizeof(dtls_record_header_t));
+                        uint8_t *frag = payload + sizeof(dtls_record_header_t) + sizeof(dtls_handshake_header_t);
+                        int frag_len = plen - sizeof(dtls_record_header_t) - sizeof(dtls_handshake_header_t);
+
+                        if (rh->content_type == DTLS_CONTENT_HANDSHAKE && hh->msg_type == DTLS_HS_FINISHED) {
+                            if (frag_len >= (int)WC_ML_KEM_512_CIPHER_TEXT_SIZE) {
+                                memcpy(kem_ciphertext, frag, WC_ML_KEM_512_CIPHER_TEXT_SIZE);
+                                enc_payload_len = frag_len - WC_ML_KEM_512_CIPHER_TEXT_SIZE;
+                                if (enc_payload_len > 0) {
+                                    memcpy(enc_payload, frag + WC_ML_KEM_512_CIPHER_TEXT_SIZE, enc_payload_len);
+                                }
+                                got_ciphertext = 1;
+                                printf("[Server] << [DTLS 1.3 Finished] Received KEM Ciphertext (%d bytes) + ChaCha20 Payload (%d bytes)\n",
+                                       WC_ML_KEM_512_CIPHER_TEXT_SIZE, enc_payload_len);
+                            }
+                        } else if (rh->content_type == DTLS_CONTENT_HANDSHAKE && hh->msg_type == DTLS_HS_CERTIFICATE_VERIFY) {
+                            uint32_t offset = dtls_get_uint24(hh->fragment_offset);
+                            if (offset == 0 && frag_len == 1210) {
+                                memcpy(&client_sig[0], frag, 1210);
+                                client_sig_chunks |= 0x01;
+                                printf("[Server] << [DTLS 1.3 CertificateVerify] Received Client ML-DSA Signature Chunk 0 (1210 bytes)\n");
+                            } else if (offset == 1210 && frag_len == 1210) {
+                                memcpy(&client_sig[1210], frag, 1210);
+                                client_sig_chunks |= 0x02;
+                                printf("[Server] << [DTLS 1.3 CertificateVerify] Received Client ML-DSA Signature Chunk 1 (1210 bytes)\n");
+                            }
+                        }
                     } else if (plen > 0 && payload[0] == TAG_KEM_CIPHER && plen >= (1 + WC_ML_KEM_512_CIPHER_TEXT_SIZE)) {
+                        // Fallback support for unencapsulated frame
                         memcpy(kem_ciphertext, &payload[1], WC_ML_KEM_512_CIPHER_TEXT_SIZE);
                         enc_payload_len = plen - 1 - WC_ML_KEM_512_CIPHER_TEXT_SIZE;
                         if (enc_payload_len > 0) {
@@ -332,18 +401,30 @@ int main() {
     printf("         \"%s\"\n", decrypted_msg);
     printf("=================================================================\n\n");
 
-    // 10. Send Encrypted Confirmation ACK to Client
+    // 10. Send Encrypted Confirmation ACK to Client (DTLS 1.3 ApplicationData)
     const char *ack = "SERVER_ACK: Mutual PQC Handshake & ChaCha20 Session Established.";
     unsigned char enc_ack[128] = {0};
     wc_Chacha_SetIV(&chacha, iv, 0);
     wc_Chacha_Process(&chacha, enc_ack, (const unsigned char*)ack, strlen(ack));
 
-    uint8_t ack_pkt[1 + 128];
-    ack_pkt[0] = TAG_SERVER_ACK;
-    memcpy(&ack_pkt[1], enc_ack, strlen(ack));
-    send_raw_udp(sockfd, &sll, server_mac, client_mac, server_ip, client_ip, PORT, PORT, ack_pkt, 1 + strlen(ack));
-    printf("[Server] >> Sent Encrypted ChaCha20 ACK to Client!\n");
+    uint8_t ack_pkt[sizeof(dtls_record_header_t) + 128];
+    dtls_record_header_t *rh_ack = (dtls_record_header_t *)ack_pkt;
+    dtls_build_record_header(rh_ack, DTLS_CONTENT_APPLICATION_DATA, DTLS_EPOCH_APP_DATA, 1, strlen(ack));
+    memcpy(ack_pkt + sizeof(dtls_record_header_t), enc_ack, strlen(ack));
+
+    printf("[Server] Pacing and transmitting Encrypted DTLS 1.3 ApplicationData ACK to Client...\n");
+    // Pacing delay: Allow simulated RISC-V client to finish UART log output and enter udp_service() loop
+    usleep(250000); // 250 ms
+
+    // Transmit ACK 3 times spaced by 150ms to guarantee reception across simulated TAP interface
+    for (int ack_i = 0; ack_i < 3; ack_i++) {
+        send_raw_udp(sockfd, &sll, server_mac, client_mac, server_ip, client_ip, PORT, PORT, ack_pkt, sizeof(dtls_record_header_t) + strlen(ack));
+        usleep(150000); // 150 ms
+    }
+    printf("[Server] >> Sent Encrypted DTLS 1.3 ApplicationData ACK to Client (transmitted 3x)!\n");
     printf("[Server] Session successfully secured against quantum & MITM attacks.\n");
+
+    sleep(1); // Keep socket open briefly before teardown
 
     wc_dilithium_free(&server_mldsa_priv);
     wc_dilithium_free(&client_mldsa_pub);

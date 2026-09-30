@@ -22,7 +22,21 @@ if [ ! -f "build/sim/gateware/sim.v" ] && [ ! -d "build/sim/gateware" ]; then
     sudo env "PATH=$PATH" litex_sim --with-ethernet --csr-json csr.json --cpu-type=vexriscv --cpu-variant=full --integrated-main-ram-size=0x06400000 --libc-mode full --no-compile-gateware
 fi
 
+# Clean up any stale/orphaned simulation processes from previous runs
+echo "Cleaning up any stale simulation processes..."
+sudo pkill -9 -f "Vsim" 2>/dev/null || true
+sudo pkill -9 -f "litex_sim" 2>/dev/null || true
+sleep 0.5
+
+cleanup() {
+    sudo pkill -9 -f "Vsim" 2>/dev/null || true
+    sudo pkill -9 -f "litex_sim" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
 # 4. Launch simulation
 echo ""
 echo "=== Launching LiteX RISC-V Simulator ==="
 sudo env "PATH=$PATH" litex_sim --with-ethernet --csr-json csr.json --cpu-type=vexriscv --cpu-variant=full --integrated-main-ram-size=0x06400000 --libc-mode full --ram-init=boot/boot.bin
+
+
