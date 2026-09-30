@@ -11,20 +11,32 @@
 #include <net/if.h>
 
 #include <wolfssl/wolfcrypt/settings.h>
-#include <wolfssl/wolfcrypt/mlkem.h>
+#include <wolfssl/wolfcrypt/wc_mlkem.h>
+#include <wolfssl/wolfcrypt/dilithium.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/chacha.h>
+#include "mldsa_keys.h"
 
 int CustomRngGenerateBlock(unsigned char *out, unsigned int sz) {
     FILE* f = fopen("/dev/urandom", "r");
+    if (!f) return -1;
     fread(out, 1, sz, f);
     fclose(f);
     return 0;
 }
-void* GetCA(void* sign, unsigned char* hash) { return NULL; }
-void* GetCAByName(void* sign, unsigned char* hash) { return NULL; }
+void* GetCA(void* sign, unsigned char* hash) { (void)sign; (void)hash; return NULL; }
+void* GetCAByName(void* sign, unsigned char* hash) { (void)sign; (void)hash; return NULL; }
 
-unsigned short csum(unsigned short *ptr, int nbytes);
+unsigned short csum(unsigned short *ptr, int nbytes) {
+    long sum = 0;
+    unsigned short oddbyte = 0;
+    while(nbytes > 1) { sum += *ptr++; nbytes -= 2; }
+    if(nbytes == 1) { *((unsigned char*)&oddbyte) = *(unsigned char*)ptr; sum += oddbyte; }
+    sum = (sum >> 16) + (sum & 0xffff);
+    sum = sum + (sum >> 16);
+    return (short)~sum;
+}
+
 struct pseudo_header {
     uint32_t source_address;
     uint32_t dest_address;
@@ -32,6 +44,7 @@ struct pseudo_header {
     uint8_t protocol;
     uint16_t udp_length;
 };
+
 unsigned short udp_checksum(struct iphdr *iph, struct udphdr *udph, unsigned char *payload, int payload_len) {
     struct pseudo_header psh;
     psh.source_address = iph->saddr;
@@ -51,37 +64,127 @@ unsigned short udp_checksum(struct iphdr *iph, struct udphdr *udph, unsigned cha
     return check;
 }
 
-unsigned short csum(unsigned short *ptr, int nbytes) {
-    long sum = 0;
-    unsigned short oddbyte = 0;
-    while(nbytes > 1) { sum += *ptr++; nbytes -= 2; }
-    if(nbytes == 1) { *((unsigned char*)&oddbyte) = *(unsigned char*)ptr; sum += oddbyte; }
-    sum = (sum >> 16) + (sum & 0xffff);
-    sum = sum + (sum >> 16);
-    return (short)~sum;
+static void send_raw_udp(int sockfd, struct sockaddr_ll *sll,
+                         const uint8_t *src_mac, const uint8_t *dst_mac,
+                         uint32_t src_ip, uint32_t dst_ip,
+                         uint16_t src_port, uint16_t dst_port,
+                         const uint8_t *payload, size_t payload_len) {
+    uint8_t pkt[2048];
+    memset(pkt, 0, sizeof(pkt));
+
+    struct ethhdr *eth = (struct ethhdr *)pkt;
+    memcpy(eth->h_dest, dst_mac, 6);
+    memcpy(eth->h_source, src_mac, 6);
+    eth->h_proto = htons(ETH_P_IP);
+
+    struct iphdr *iph = (struct iphdr *)(pkt + sizeof(struct ethhdr));
+    iph->ihl = 5;
+    iph->version = 4;
+    iph->tos = 0;
+    iph->tot_len = htons(sizeof(struct iphdr) + sizeof(struct udphdr) + payload_len);
+    iph->id = htons(54321);
+    iph->frag_off = 0;
+    iph->ttl = 64;
+    iph->protocol = IPPROTO_UDP;
+    iph->saddr = src_ip;
+    iph->daddr = dst_ip;
+    iph->check = 0;
+    iph->check = csum((unsigned short *)iph, iph->ihl * 4);
+
+    struct udphdr *udph = (struct udphdr *)(pkt + sizeof(struct ethhdr) + sizeof(struct iphdr));
+    udph->source = htons(src_port);
+    udph->dest = htons(dst_port);
+    udph->len = htons(sizeof(struct udphdr) + payload_len);
+    udph->check = 0;
+    udph->check = udp_checksum(iph, udph, (unsigned char *)payload, payload_len);
+
+    memcpy(pkt + sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr), payload, payload_len);
+
+    int total_len = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr) + payload_len;
+    sendto(sockfd, pkt, total_len, 0, (struct sockaddr*)sll, sizeof(*sll));
 }
 
 #define PORT 5005
 #define MAXLINE 2048
 
+#define TAG_KEM_PUB       0x01
+#define TAG_SERVER_SIG_0  0x11
+#define TAG_SERVER_SIG_1  0x12
+#define TAG_KEM_CIPHER    0x02
+#define TAG_CLIENT_SIG_0  0x21
+#define TAG_CLIENT_SIG_1  0x22
+#define TAG_SERVER_ACK    0x03
+
+static void send_server_flight(int sockfd, struct sockaddr_ll *sll,
+                               const uint8_t *src_mac, const uint8_t *dst_mac,
+                               uint32_t src_ip, uint32_t dst_ip,
+                               const uint8_t *pub_key, size_t pub_key_sz,
+                               const uint8_t *sig, size_t sig_sz) {
+    (void)sig_sz;
+    uint8_t msg_pub[1 + pub_key_sz];
+    msg_pub[0] = TAG_KEM_PUB;
+    memcpy(&msg_pub[1], pub_key, pub_key_sz);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_pub, sizeof(msg_pub));
+    usleep(250000); // 250ms LiteEth hardware FIFO pacing
+
+    uint8_t msg_sig0[1 + 1210];
+    msg_sig0[0] = TAG_SERVER_SIG_0;
+    memcpy(&msg_sig0[1], &sig[0], 1210);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_sig0, sizeof(msg_sig0));
+    usleep(250000);
+
+    uint8_t msg_sig1[1 + 1210];
+    msg_sig1[0] = TAG_SERVER_SIG_1;
+    memcpy(&msg_sig1[1], &sig[1210], 1210);
+    send_raw_udp(sockfd, sll, src_mac, dst_mac, src_ip, dst_ip, PORT, PORT, msg_sig1, sizeof(msg_sig1));
+}
+
 int main() {
     int sockfd;
     unsigned char buffer[MAXLINE];
     
-    // 1. Initialize PQC KEM Server Key
+    printf("=================================================================\n");
+    printf("     PQC-RISC: Post-Quantum IoT Server with Mutual Auth          \n");
+    printf("  Protocols: ML-KEM-512 (FIPS 203) + ML-DSA-44 (FIPS 204)       \n");
+    printf("  Symmetric Cipher: ChaCha20 (Constant-Time ARX Stream Cipher)   \n");
+    printf("=================================================================\n\n");
+
+    // 1. Initialize PQC KEM Server Keypair (ML-KEM-512)
     WC_RNG rng;
-    MlKemKey* server_key = wc_MlKemKey_New(WC_ML_KEM_512, NULL, -1);
+    wc_InitRng(&rng);
+    MlKemKey* server_kem_key = wc_MlKemKey_New(WC_ML_KEM_512, NULL, -1);
     unsigned char pub_key[WC_ML_KEM_512_PUBLIC_KEY_SIZE];
     
-    wc_InitRng(&rng);
-    printf("[Server] Generating ML-KEM-512 Keys (This might take a second)...\n");
-    wc_MlKemKey_MakeKey(server_key, &rng);
-    wc_MlKemKey_EncodePublicKey(server_key, pub_key, sizeof(pub_key));
-    printf("[Server] Public Key Generated (Size: %ld bytes)\n", sizeof(pub_key));
+    printf("[Server] Generating Ephemeral ML-KEM-512 Keypair...\n");
+    wc_MlKemKey_MakeKey(server_kem_key, &rng);
+    wc_MlKemKey_EncodePublicKey(server_kem_key, pub_key, sizeof(pub_key));
+    printf("[Server] ML-KEM-512 Public Key Generated (%ld bytes)\n", sizeof(pub_key));
 
-    // 2. Setup RAW Socket to bypass Linux Kernel filtering
+    // 2. Load Pre-shared ML-DSA-44 Identity Keys
+    dilithium_key server_mldsa_priv;
+    wc_dilithium_init(&server_mldsa_priv);
+    wc_dilithium_set_level(&server_mldsa_priv, 2);
+    wc_dilithium_import_key(SERVER_MLDSA_PRIVKEY, sizeof(SERVER_MLDSA_PRIVKEY),
+                            SERVER_MLDSA_PUBKEY, sizeof(SERVER_MLDSA_PUBKEY), &server_mldsa_priv);
+
+    dilithium_key client_mldsa_pub;
+    wc_dilithium_init(&client_mldsa_pub);
+    wc_dilithium_set_level(&client_mldsa_pub, 2);
+    wc_dilithium_import_public(CLIENT_MLDSA_PUBKEY, sizeof(CLIENT_MLDSA_PUBKEY), &client_mldsa_pub);
+    printf("[Server] Loaded Pre-Shared ML-DSA-44 Identity Keys (Mutual Authentication Enabled)\n");
+
+    // Sign the Server ML-KEM Public Key with Server's ML-DSA Private Key
+    printf("[Server] Cryptographically signing ML-KEM Public Key with ML-DSA-44...\n");
+    unsigned char server_sig[MLDSA_SIG_SIZE];
+    word32 server_sig_len = sizeof(server_sig);
+    unsigned char mldsa_seed[32];
+    CustomRngGenerateBlock(mldsa_seed, 32);
+    wc_dilithium_sign_msg_with_seed(pub_key, sizeof(pub_key), server_sig, &server_sig_len, &server_mldsa_priv, mldsa_seed);
+    printf("[Server] ML-DSA-44 Digital Signature Generated (%d bytes)\n\n", server_sig_len);
+
+    // 3. Setup RAW Socket to capture frames directly on tap0
     if ((sockfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))) < 0) {
-        perror("Raw socket creation failed (Did you forget sudo?)");
+        perror("Raw socket creation failed (Requires sudo)");
         exit(EXIT_FAILURE);
     }
     
@@ -96,115 +199,155 @@ int main() {
         exit(EXIT_FAILURE);
     }
 
-    printf("[Server] RAW Socket Bound to tap0. Listening for UDP Port %d...\n", PORT);
+    printf("[Server] RAW Socket Bound to tap0. Awaiting Client Probe on Port %d...\n", PORT);
     
-    // 3. Wait for "HELLO" from RISC-V Client
+    uint8_t client_mac[6];
+    uint8_t server_mac[6];
+    uint32_t client_ip = 0;
+    uint32_t server_ip = 0;
+
+    // 4. Wait for Client "HELLO" Probe
     while(1) {
-        int n = recvfrom(sockfd, buffer, MAXLINE, 0, NULL, NULL);
-        
+        recvfrom(sockfd, buffer, MAXLINE, 0, NULL, NULL);
         struct ethhdr *eth = (struct ethhdr *)buffer;
         if (ntohs(eth->h_proto) == ETH_P_IP) {
             struct iphdr *iph = (struct iphdr *)(buffer + sizeof(struct ethhdr));
             if (iph->protocol == IPPROTO_UDP) {
                 struct udphdr *udph = (struct udphdr *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4);
-                
                 if (ntohs(udph->dest) == PORT) {
                     char *payload = (char *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr));
                     if (strncmp(payload, "HELLO", 5) == 0) {
-                        printf("[Server] Received HELLO from RISC-V Client!\n");
-                        printf("[Server] Transmitting 800-byte Public Key...\n");
-    printf("[Server] Public Key (first 32 bytes):\n");
+                        printf("\n[Server] >> Received HELLO probe from RISC-V Client!\n");
+                        memcpy(client_mac, eth->h_source, 6);
+                        memcpy(server_mac, eth->h_dest, 6);
+                        client_ip = iph->saddr;
+                        server_ip = iph->daddr;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Transmit Authenticated Public Key Flight:
+    // Packet A: [TAG_KEM_PUB (0x01) | pub_key (800B)]
+    // Packet B: [TAG_SERVER_SIG_0 (0x11) | server_sig[0..1209]]
+    // Packet C: [TAG_SERVER_SIG_1 (0x12) | server_sig[1210..2419]]
+    printf("[Server] Transmitting ML-KEM-512 Public Key + ML-DSA-44 Signature...\n");
+    send_server_flight(sockfd, &sll, server_mac, client_mac, server_ip, client_ip,
+                       pub_key, sizeof(pub_key), server_sig, sizeof(server_sig));
+    printf("[Server] >> Public Key and Digital Signature Dispatched (Server Authenticated)!\n\n");
+
+    // 6. Receive Client Response:
+    // - Packet with KEM Ciphertext + Encrypted ChaCha20 Payload
+    // - Packet with Client ML-DSA Signature Chunk 0
+    // - Packet with Client ML-DSA Signature Chunk 1
+    printf("[Server] Awaiting Client Ciphertext, ML-DSA Signature, and ChaCha20 Payload...\n");
+
+    uint8_t client_sig[MLDSA_SIG_SIZE];
+    memset(client_sig, 0, sizeof(client_sig));
+    uint8_t client_sig_chunks = 0;
+    uint8_t kem_ciphertext[WC_ML_KEM_512_CIPHER_TEXT_SIZE];
+    uint8_t enc_payload[128];
+    int enc_payload_len = 0;
+    int got_ciphertext = 0;
+
+    while(got_ciphertext == 0 || client_sig_chunks != 0x03) {
+        recvfrom(sockfd, buffer, MAXLINE, 0, NULL, NULL);
+        struct ethhdr *eth = (struct ethhdr *)buffer;
+        if (ntohs(eth->h_proto) == ETH_P_IP) {
+            struct iphdr *iph = (struct iphdr *)(buffer + sizeof(struct ethhdr));
+            if (iph->protocol == IPPROTO_UDP) {
+                struct udphdr *udph = (struct udphdr *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4);
+                if (ntohs(udph->dest) == PORT) {
+                    uint8_t *payload = (uint8_t *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr));
+                    int plen = ntohs(udph->len) - sizeof(struct udphdr);
+                    
+                    if (plen == 5 && strncmp((char *)payload, "HELLO", 5) == 0) {
+                        printf("[Server] >> Client re-probe 'HELLO' received. Retransmitting Public Key + Signatures...\n");
+                        send_server_flight(sockfd, &sll, server_mac, client_mac, server_ip, client_ip,
+                                           pub_key, sizeof(pub_key), server_sig, sizeof(server_sig));
+                    } else if (plen > 0 && payload[0] == TAG_KEM_CIPHER && plen >= (1 + WC_ML_KEM_512_CIPHER_TEXT_SIZE)) {
+                        memcpy(kem_ciphertext, &payload[1], WC_ML_KEM_512_CIPHER_TEXT_SIZE);
+                        enc_payload_len = plen - 1 - WC_ML_KEM_512_CIPHER_TEXT_SIZE;
+                        if (enc_payload_len > 0) {
+                            memcpy(enc_payload, &payload[1 + WC_ML_KEM_512_CIPHER_TEXT_SIZE], enc_payload_len);
+                        }
+                        got_ciphertext = 1;
+                        printf("[Server] << Received KEM Ciphertext (%d bytes) + ChaCha20 Payload (%d bytes)\n",
+                               WC_ML_KEM_512_CIPHER_TEXT_SIZE, enc_payload_len);
+                    } else if (plen == (1 + 1210) && payload[0] == TAG_CLIENT_SIG_0) {
+                        memcpy(&client_sig[0], &payload[1], 1210);
+                        client_sig_chunks |= 0x01;
+                        printf("[Server] << Received Client ML-DSA Signature Chunk 0 (1210 bytes)\n");
+                    } else if (plen == (1 + 1210) && payload[0] == TAG_CLIENT_SIG_1) {
+                        memcpy(&client_sig[1210], &payload[1], 1210);
+                        client_sig_chunks |= 0x02;
+                        printf("[Server] << Received Client ML-DSA Signature Chunk 1 (1210 bytes)\n");
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Cryptographically Verify Client's Signature over the KEM Ciphertext
+    printf("\n[Server] Verifying Client's ML-DSA-44 Signature over Ciphertext...\n");
+    int verifyRes = 0;
+    wc_dilithium_verify_msg(client_sig, sizeof(client_sig), kem_ciphertext,
+                           sizeof(kem_ciphertext), &verifyRes, &client_mldsa_pub);
+    if (verifyRes != 1) {
+        fprintf(stderr, "\n[CRITICAL ERROR] Client ML-DSA-44 Signature Verification FAILED!\n");
+        fprintf(stderr, "[CRITICAL ERROR] Untrusted client or active MITM detected. Halting.\n");
+        close(sockfd);
+        return 1;
+    }
+    printf(">> [MUTUAL AUTHENTICATION SUCCESS] Client Identity Authenticated via ML-DSA-44! <<\n\n");
+
+    // 8. Decapsulate the KEM Shared Secret
+    unsigned char server_shared_secret[WC_ML_KEM_SS_SZ];
+    int ret = wc_MlKemKey_Decapsulate(server_kem_key, server_shared_secret, kem_ciphertext, sizeof(kem_ciphertext));
+    if (ret != 0) {
+        fprintf(stderr, "[Server] Decapsulation Failed: %d\n", ret);
+        close(sockfd);
+        return 1;
+    }
+    printf("[Server] Successfully decapsulated 256-bit Shared Secret:\n");
     for(int i=0; i<32; i++) {
-        printf("%02x", pub_key[i]);
+        printf("%02x", server_shared_secret[i]);
         if ((i+1)%16 == 0) printf("\n");
         else printf(" ");
     }
     printf("\n");
-                        
-                        // Swap MACs
-                        unsigned char temp_mac[6];
-                        memcpy(temp_mac, eth->h_dest, 6);
-                        memcpy(eth->h_dest, eth->h_source, 6);
-                        memcpy(eth->h_source, temp_mac, 6);
-                        
-                        // Swap IPs and Fix Checksum
-                        uint32_t temp_ip = iph->daddr;
-                        iph->daddr = iph->saddr;
-                        iph->saddr = temp_ip;
-                        iph->tot_len = htons(sizeof(struct iphdr) + sizeof(struct udphdr) + sizeof(pub_key));
-                        iph->check = 0;
-                        iph->check = csum((unsigned short *)iph, iph->ihl * 4);
-                        
-                        // Swap Ports
-                        uint16_t temp_port = udph->dest;
-                        udph->dest = udph->source;
-                        udph->source = temp_port;
-                        udph->len = htons(sizeof(struct udphdr) + sizeof(pub_key));
-                        udph->check = 0;
-                        udph->check = udp_checksum(iph, udph, pub_key, sizeof(pub_key));
-                        
-                        // Copy payload
-                        memcpy(buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr), pub_key, sizeof(pub_key));
-                        
-                        // Send Raw Frame!
-                        int packet_len = sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr) + sizeof(pub_key);
-                        sendto(sockfd, buffer, packet_len, 0, (struct sockaddr*)&sll, sizeof(sll));
-                        break;
-                    }
-                }
-            }
-        }
-    }
 
-    // 4. Wait for Encapsulated Ciphertext + Encrypted Payload
-    while(1) {
-        int n = recvfrom(sockfd, buffer, MAXLINE, 0, NULL, NULL);
-        struct ethhdr *eth = (struct ethhdr *)buffer;
-        
-        if (ntohs(eth->h_proto) == ETH_P_IP) {
-            struct iphdr *iph = (struct iphdr *)(buffer + sizeof(struct ethhdr));
-            if (iph->protocol == IPPROTO_UDP) {
-                struct udphdr *udph = (struct udphdr *)(buffer + sizeof(struct ethhdr) + iph->ihl * 4);
-                
-                if (ntohs(udph->dest) == PORT) {
-                    int payload_len = ntohs(udph->len) - sizeof(struct udphdr);
-                    
-                    if (payload_len > WC_ML_KEM_512_CIPHER_TEXT_SIZE) {
-                        printf("\n[Server] Received KEM Ciphertext + Encrypted Payload (%d bytes)!\n", payload_len);
-                        
-                        unsigned char* packet_payload = buffer + sizeof(struct ethhdr) + iph->ihl * 4 + sizeof(struct udphdr);
-                        unsigned char server_shared_secret[WC_ML_KEM_SS_SZ];
-                        
-                        int ret = wc_MlKemKey_Decapsulate(server_key, server_shared_secret, packet_payload, WC_ML_KEM_512_CIPHER_TEXT_SIZE);
-                        if (ret == 0) {
-                            printf("[Server] Successfully decapsulated Shared Secret!\n");
-                        } else {
-                            printf("[Server] Decapsulation Failed: %d\n", ret);
-                            continue;
-                        }
+    // 9. Decrypt Telemetry using ChaCha20
+    ChaCha chacha;
+    unsigned char iv[12] = {0};
+    unsigned char decrypted_msg[128] = {0};
+    wc_Chacha_SetKey(&chacha, server_shared_secret, 32);
+    wc_Chacha_SetIV(&chacha, iv, 0);
+    wc_Chacha_Process(&chacha, decrypted_msg, enc_payload, enc_payload_len);
 
-                        int enc_len = payload_len - WC_ML_KEM_512_CIPHER_TEXT_SIZE;
-                        unsigned char* encrypted_payload = packet_payload + WC_ML_KEM_512_CIPHER_TEXT_SIZE;
-                        
-                        ChaCha chacha;
-                        unsigned char iv[12] = {0}; 
-                        unsigned char decrypted_payload[128] = {0};
-                        
-                        wc_Chacha_SetKey(&chacha, server_shared_secret, 32);
-                        wc_Chacha_SetIV(&chacha, iv, 0); 
-                        wc_Chacha_Process(&chacha, decrypted_payload, encrypted_payload, enc_len);
-                        
-                        printf("[Server] ========================================\n");
-                        printf("[Server] DECRYPTED MESSAGE: %s\n", decrypted_payload);
-                        printf("[Server] ========================================\n");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    
-    wc_MlKemKey_Delete(server_key, &server_key);
+    printf("=================================================================\n");
+    printf("[Server] DECRYPTED CHACHA20 MESSAGE:\n");
+    printf("         \"%s\"\n", decrypted_msg);
+    printf("=================================================================\n\n");
+
+    // 10. Send Encrypted Confirmation ACK to Client
+    const char *ack = "SERVER_ACK: Mutual PQC Handshake & ChaCha20 Session Established.";
+    unsigned char enc_ack[128] = {0};
+    wc_Chacha_SetIV(&chacha, iv, 0);
+    wc_Chacha_Process(&chacha, enc_ack, (const unsigned char*)ack, strlen(ack));
+
+    uint8_t ack_pkt[1 + 128];
+    ack_pkt[0] = TAG_SERVER_ACK;
+    memcpy(&ack_pkt[1], enc_ack, strlen(ack));
+    send_raw_udp(sockfd, &sll, server_mac, client_mac, server_ip, client_ip, PORT, PORT, ack_pkt, 1 + strlen(ack));
+    printf("[Server] >> Sent Encrypted ChaCha20 ACK to Client!\n");
+    printf("[Server] Session successfully secured against quantum & MITM attacks.\n");
+
+    wc_dilithium_free(&server_mldsa_priv);
+    wc_dilithium_free(&client_mldsa_pub);
+    wc_MlKemKey_Delete(server_kem_key, &server_kem_key);
     wc_FreeRng(&rng);
     close(sockfd);
     return 0;

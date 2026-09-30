@@ -10,6 +10,7 @@ ENV_DIR="$ROOT_DIR/Constraint_Env_Sim"
 echo "=== [1/3] Syncing client source files ==="
 cp "$ROOT_DIR/client/main.c" "$ENV_DIR/boot/main.c"
 cp "$ROOT_DIR/client/user_settings.h" "$ENV_DIR/boot/wolfssl/wolfcrypt/user_settings.h"
+cp "$ROOT_DIR/client/mldsa_keys.h" "$ENV_DIR/boot/mldsa_keys.h"
 
 echo "=== [2/3] Setting up compiler environment ==="
 cd "$ENV_DIR"
