@@ -1,0 +1,19 @@
+# Simulator & environment builds
+Constraint_Env_Sim
+Constraint_Env_Sim/*
+!Constraint_Env_Sim/.gitkeep
+
+# Compiled binaries and objects
+*.o
+server/secure_host_server
+secure_host_server
+
+# Capture files
+capture/*.pcap
+capture/*.pcapng
+*.pcap
+
+# Temporary & editor files
+*.swp
+*~
+.DS_Store
